@@ -16,11 +16,17 @@
 package gitlab
 
 import (
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 
 	gitlab "gitlab.com/gitlab-org/api/client-go/v3"
+
+	"github.com/sigstore/cosign/v4/pkg/cosign/env"
 )
 
 func TestIsGroup(t *testing.T) {
@@ -125,5 +131,122 @@ func TestReferenceScheme(t *testing.T) {
 	expected := "gitlab"
 	if ReferenceScheme != expected {
 		t.Errorf("ReferenceScheme = %q, want %q", ReferenceScheme, expected)
+	}
+}
+
+// signingVariableKeys are the CI variables that hold the cosign private key
+// and the password that decrypts it. COSIGN_PUBLIC_KEY is created alongside
+// them with the same flags, but it is public material and is not checked here.
+var signingVariableKeys = []string{"COSIGN_PRIVATE_KEY", "COSIGN_PASSWORD"}
+
+// TestPutSecretProjectSigningVariablesProtected runs generate-key-pair's
+// GitLab project path and records the variable-create requests the real
+// client sends. COSIGN_PRIVATE_KEY and COSIGN_PASSWORD must be protected so a
+// pipeline on a branch that is not protected does not receive them.
+func TestPutSecretProjectSigningVariablesProtected(t *testing.T) {
+	bodies := putSecretAgainst(t, "owner/project", true)
+	assertSigningVariablesProtected(t, bodies)
+}
+
+// TestPutSecretGroupSigningVariablesProtected is the group form of the same
+// store: gitlab://[GROUP_NAME] writes the signing material with the group
+// variable API.
+func TestPutSecretGroupSigningVariablesProtected(t *testing.T) {
+	bodies := putSecretAgainst(t, "mygroup", false)
+	assertSigningVariablesProtected(t, bodies)
+}
+
+// putSecretAgainst points PutSecret at a local GitLab API. projectOK selects
+// the project variable API; otherwise the reference resolves as a group.
+// The returned bodies are the create-variable requests, with no values logged.
+func putSecretAgainst(t *testing.T, ref string, projectOK bool) [][]byte {
+	t.Helper()
+
+	var mu sync.Mutex
+	var bodies [][]byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/projects/"):
+			if projectOK {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"id":1}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/groups/"):
+			if !projectOK {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"id":1}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/variables"):
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			bodies = append(bodies, body)
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"key":"stored"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	t.Setenv(env.VariableGitLabToken.String(), "placeholder")
+	t.Setenv(env.VariableGitLabHost.String(), server.URL)
+	t.Chdir(t.TempDir())
+
+	err := New().PutSecret(t.Context(), ref, func(bool) ([]byte, error) {
+		return []byte("placeholder"), nil
+	})
+	if err != nil {
+		t.Fatalf("PutSecret: %v", err)
+	}
+	return bodies
+}
+
+// assertSigningVariablesProtected fails while the private key or its password
+// is created with protected absent or false. GitLab's API defaults an omitted
+// protected flag to false, and a false value is stored and then injected into
+// jobs whose ref is not protected.
+func assertSigningVariablesProtected(t *testing.T, bodies [][]byte) {
+	t.Helper()
+
+	seen := map[string]bool{}
+	for _, body := range bodies {
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(body, &raw); err != nil {
+			t.Fatalf("variable create body is not JSON: %v", err)
+		}
+		keyRaw, ok := raw["key"]
+		if !ok {
+			t.Fatal("variable create body has no key")
+		}
+		var key string
+		if err := json.Unmarshal(keyRaw, &key); err != nil {
+			t.Fatalf("variable create key: %v", err)
+		}
+		if key != "COSIGN_PRIVATE_KEY" && key != "COSIGN_PASSWORD" {
+			continue
+		}
+		seen[key] = true
+		protected, ok := raw["protected"]
+		if !ok || string(protected) != "true" {
+			shown := "omitted"
+			if ok {
+				shown = string(protected)
+			}
+			t.Errorf("%s would be present in a job on an unprotected ref (protected=%s, want true)", key, shown)
+		}
+	}
+	for _, key := range signingVariableKeys {
+		if !seen[key] {
+			t.Errorf("%s was not created", key)
+		}
 	}
 }
