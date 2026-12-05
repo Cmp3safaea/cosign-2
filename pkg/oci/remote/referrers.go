@@ -19,11 +19,30 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/sigstore/cosign/v4/pkg/oci"
 )
 
 var remoteReferrers = remote.Referrers
 
-// Referrers fetches references using registry options.
+// MaxReferrers is the largest number of referrers cosign will process for a
+// single subject. Callers fetch every listed referrer, so the registry-supplied
+// list length must be bounded the same way signature layers are.
+const MaxReferrers = maxLayers
+
+// CheckReferrersLimit returns *oci.MaxLayersExceeded if the index lists more
+// than MaxReferrers manifests.
+func CheckReferrersLimit(idx *v1.IndexManifest) error {
+	if idx == nil {
+		return nil
+	}
+	if n := int64(len(idx.Manifests)); n > MaxReferrers {
+		return oci.NewMaxLayersExceeded(n, MaxReferrers)
+	}
+	return nil
+}
+
+// Referrers fetches references using registry options. It refuses an index
+// listing more than MaxReferrers manifests.
 func Referrers(d name.Digest, artifactType string, opts ...Option) (*v1.IndexManifest, error) {
 	o := makeOptions(name.Repository{}, opts...)
 	if (o.TargetRepository != name.Repository{}) {
@@ -38,5 +57,12 @@ func Referrers(d name.Digest, artifactType string, opts ...Option) (*v1.IndexMan
 	if err != nil {
 		return nil, err
 	}
-	return idx.IndexManifest()
+	m, err := idx.IndexManifest()
+	if err != nil {
+		return nil, err
+	}
+	if err := CheckReferrersLimit(m); err != nil {
+		return nil, err
+	}
+	return m, nil
 }

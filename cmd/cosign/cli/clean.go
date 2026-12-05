@@ -101,6 +101,14 @@ func CleanCmd(ctx context.Context, regOpts options.RegistryOptions, cleanType op
 		return err
 	}
 	if idx != nil {
+		idxManifest, err := idx.IndexManifest()
+		if err != nil {
+			return err
+		}
+		if err := ociremote.CheckReferrersLimit(idxManifest); err != nil {
+			return err
+		}
+
 		// Delete manifest
 		imgDigest, err := idx.Digest()
 		if err != nil {
@@ -114,10 +122,6 @@ func CleanCmd(ctx context.Context, regOpts options.RegistryOptions, cleanType op
 		referrerRefs = append(referrerRefs, referrerDigest)
 
 		// Delete layers in the manifest
-		idxManifest, err := idx.IndexManifest()
-		if err != nil {
-			return err
-		}
 		if idxManifest != nil {
 			for _, manifest := range idxManifest.Manifests {
 				layerDigestStr := fmt.Sprintf("%s@%s", targetRepo.Name(), manifest.Digest.String())

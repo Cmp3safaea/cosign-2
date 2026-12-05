@@ -988,6 +988,7 @@ func getLocalBundleDescriptorsWithFilter(path string, isAttestation bool) ([]bun
 	}
 
 	var descriptors []bundleDescriptor
+	var referrers int64
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -1009,9 +1010,16 @@ func getLocalBundleDescriptorsWithFilter(path string, isAttestation bool) ([]bun
 			if isAttestation && blobManifest.Annotations != nil && blobManifest.Annotations[ociremote.BundlePredicateType] == types.CosignSignPredicateType {
 				continue
 			}
+			referrers++
+			if referrers > ociremote.MaxReferrers {
+				return nil, nil, oci.NewMaxLayersExceeded(referrers, ociremote.MaxReferrers)
+			}
 			// Collect bundle layer descriptors from this referrer manifest
 			for _, layer := range blobManifest.Layers {
 				if strings.HasPrefix(string(layer.MediaType), "application/vnd.dev.sigstore.bundle") {
+					if n := int64(len(descriptors)) + 1; n > ociremote.MaxReferrers {
+						return nil, nil, oci.NewMaxLayersExceeded(n, ociremote.MaxReferrers)
+					}
 					// layer.Digest.Hex is validated by go-containerregistry to be a valid hex hash,
 					// but use filepath.Clean for defense-in-depth against path traversal
 					descriptors = append(descriptors, bundleDescriptor{
