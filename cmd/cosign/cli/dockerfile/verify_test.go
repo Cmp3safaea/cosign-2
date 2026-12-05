@@ -187,3 +187,142 @@ FROM ${BASE_IMAGE}`,
 		})
 	}
 }
+
+// TestDockerfileStageVariableScope is the spec for image discovery under
+// Docker's stage rules. BuildKit expands each FROM with the global ARG scope
+// only (moby/buildkit v0.35.1 frontend/dockerfile/dockerfile2llb/convert.go
+// buildDispatchStates) and meta-args are only ARG instructions that appear
+// before the first FROM (instructions/parse.go Parse). An ENV or ARG written
+// inside a stage does not replace that global ARG for a later FROM, and a
+// new stage does not keep the previous stage's ENV. --base-image-only
+// verifies whatever image is last in the returned list.
+//
+// These cases fail while discovery keeps one map for every ARG and ENV.
+func TestDockerfileStageVariableScope(t *testing.T) {
+	const (
+		unsignedImage = "example.com/unsigned/app:1"
+		signedFirst   = "example.com/signed/first:1"
+		signedOther   = "example.com/signed/other:1"
+		signedFinal   = "example.com/signed/final:1"
+	)
+
+	testCases := []struct {
+		name         string
+		fileContents string
+		expected     []string
+		wantErr      bool
+	}{
+		{
+			name: "from uses global arg default not a later stage env",
+			fileContents: `ARG BASE=example.com/unsigned/app:1
+FROM example.com/signed/first:1 AS builder
+ENV BASE=example.com/signed/other:1
+FROM ${BASE}`,
+			expected: []string{signedFirst, unsignedImage},
+		},
+		{
+			name: "from uses global arg default not a later stage env unbraced",
+			fileContents: `ARG BASE=example.com/unsigned/app:1
+FROM example.com/signed/first:1 AS builder
+ENV BASE=example.com/signed/other:1
+FROM $BASE`,
+			expected: []string{signedFirst, unsignedImage},
+		},
+		{
+			name: "platform from uses global arg default not a later stage env",
+			fileContents: `ARG BASE=example.com/unsigned/app:1
+FROM example.com/signed/first:1 AS builder
+ENV BASE=example.com/signed/other:1
+FROM --platform=linux/amd64 ${BASE}`,
+			expected: []string{signedFirst, unsignedImage},
+		},
+		{
+			name: "both from lines use the global arg when the second stage env shadows it",
+			fileContents: `ARG BASE=example.com/unsigned/app:1
+FROM ${BASE} AS builder
+ENV BASE=example.com/signed/other:1
+FROM ${BASE}`,
+			// The final image is what --base-image-only verifies.
+			expected: []string{unsignedImage, unsignedImage},
+		},
+		{
+			name: "stage arg does not replace a global arg for a later from",
+			fileContents: `ARG BASE=example.com/unsigned/app:1
+FROM example.com/signed/first:1 AS builder
+ARG BASE=example.com/signed/other:1
+FROM ${BASE}`,
+			expected: []string{signedFirst, unsignedImage},
+		},
+		{
+			name: "from fails closed when the name is only assigned by a previous stage env",
+			fileContents: `ARG BASE
+FROM example.com/signed/first:1 AS builder
+ENV BASE=example.com/signed/other:1
+FROM ${BASE}`,
+			wantErr: true,
+		},
+		{
+			name: "copy from uses global arg not a previous stage env",
+			fileContents: `ARG BASE=example.com/unsigned/app:1
+FROM example.com/signed/first:1 AS builder
+ENV BASE=example.com/signed/other:1
+FROM example.com/signed/final:1
+COPY --from=${BASE} /src /dest`,
+			expected: []string{signedFirst, signedFinal, unsignedImage},
+		},
+		{
+			name: "copy from uses global arg not a previous stage arg",
+			fileContents: `ARG BASE=example.com/unsigned/app:1
+FROM example.com/signed/first:1 AS builder
+ARG BASE=example.com/signed/other:1
+FROM example.com/signed/final:1
+COPY --from=${BASE} /src /dest`,
+			expected: []string{signedFirst, signedFinal, unsignedImage},
+		},
+		{
+			name: "copy from fails closed when the name is only assigned by a previous stage env",
+			fileContents: `ARG BASE
+FROM example.com/signed/first:1 AS builder
+ENV BASE=example.com/signed/other:1
+FROM example.com/signed/final:1
+COPY --from=${BASE} /src /dest`,
+			wantErr: true,
+		},
+		{
+			name: "same stage arg remains visible to copy from",
+			fileContents: `FROM example.com/signed/final:1
+ARG BASE=example.com/unsigned/app:1
+COPY --from=${BASE} /src /dest`,
+			expected: []string{signedFinal, unsignedImage},
+		},
+		{
+			name: "same stage env remains visible to copy from",
+			fileContents: `FROM example.com/signed/final:1
+ENV BASE=example.com/unsigned/app:1
+COPY --from=${BASE} /src /dest`,
+			expected: []string{signedFinal, unsignedImage},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newFinderCache()
+			got, err := fc.getImagesFromDockerfile(context.Background(), strings.NewReader(tc.fileContents))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("getImagesFromDockerfile returned %v, wanted an error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("getImagesFromDockerfile returned error: %v", err)
+			}
+			if !reflect.DeepEqual(tc.expected, got) {
+				t.Errorf("getImagesFromDockerfile returned %v, wanted %v", got, tc.expected)
+			}
+			if len(got) == 0 || got[len(got)-1] != tc.expected[len(tc.expected)-1] {
+				t.Errorf("last image %v, wanted %s (this is the image --base-image-only verifies)", got, tc.expected[len(tc.expected)-1])
+			}
+		})
+	}
+}
