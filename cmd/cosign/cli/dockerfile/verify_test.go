@@ -14,11 +14,25 @@
 package dockerfile
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"io"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/sigstore/cosign/v4/cmd/cosign/cli/options"
+	"github.com/sigstore/cosign/v4/cmd/cosign/cli/sign"
+	cliverify "github.com/sigstore/cosign/v4/cmd/cosign/cli/verify"
+	"github.com/sigstore/cosign/v4/pkg/cosign"
 )
 
 func TestGetImagesFromDockerfile(t *testing.T) {
@@ -186,4 +200,253 @@ FROM ${BASE_IMAGE}`,
 			}
 		})
 	}
+}
+
+// TestVerifyDockerfileContinuedImages signs one image and leaves another unsigned,
+// then runs dockerfile verification on Dockerfiles BuildKit joins before COPY and
+// FROM parsing. Verification must fail when a continued line names the unsigned
+// image, and succeed when every continued image is the signed one. A stage name
+// reached only through a continued COPY --from is not an image and must not be
+// verified.
+func TestVerifyDockerfileContinuedImages(t *testing.T) {
+	server := httptest.NewServer(registry.New(registry.WithReferrersSupport(true)))
+	t.Cleanup(server.Close)
+	host := strings.TrimPrefix(server.URL, "http://")
+	signed := host + "/signed:latest"
+	unsigned := host + "/unsigned:latest"
+	for _, image := range []string{signed, unsigned} {
+		ref, err := name.ParseReference(image)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := remote.Write(ref, empty.Image); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	keys, err := cosign.GenerateKeyPair(func(bool) ([]byte, error) { return nil, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	privateKey := filepath.Join(dir, "cosign.key")
+	publicKey := filepath.Join(dir, "cosign.pub")
+	if err := os.WriteFile(privateKey, keys.PrivateBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(publicKey, keys.PublicBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := sign.SignCmd(t.Context(), &options.RootOptions{Timeout: options.DefaultTimeout}, options.KeyOpts{
+		KeyRef:           privateKey,
+		PassFunc:         func(bool) ([]byte, error) { return nil, nil },
+		SkipConfirmation: true,
+	}, options.SignOptions{Upload: true}, []string{signed}); err != nil {
+		t.Fatal(err)
+	}
+
+	newCmd := func() *VerifyDockerfileCommand {
+		return &VerifyDockerfileCommand{
+			VerifyCommand: cliverify.VerifyCommand{
+				KeyRef:      publicKey,
+				IgnoreTlog:  true,
+				CheckClaims: true,
+			},
+		}
+	}
+	unsignedHead := strings.TrimSuffix(unsigned, "d:latest")
+
+	cases := []struct {
+		name          string
+		dockerfile    string
+		wantErr       bool
+		wantExtracted []string
+		rejectExtract []string
+	}{
+		{
+			name: "same line copy from unsigned is rejected",
+			dockerfile: fmtDockerfile(`
+FROM %s
+COPY --from=%s /src /dest
+`, signed, unsigned),
+			wantErr:       true,
+			wantExtracted: []string{signed, unsigned},
+		},
+		{
+			name: "continued copy from unsigned is rejected",
+			dockerfile: fmtDockerfile(`
+FROM %s
+COPY \
+  --from=%s /src /dest
+`, signed, unsigned),
+			wantErr:       true,
+			wantExtracted: []string{signed, unsigned},
+		},
+		{
+			name: "lowercase continued copy from unsigned is rejected",
+			dockerfile: fmtDockerfile(`
+FROM %s
+copy \
+	--from=%s /src /dest
+`, signed, unsigned),
+			wantErr:       true,
+			wantExtracted: []string{signed, unsigned},
+		},
+		{
+			name: "copy flag then continued from unsigned is rejected",
+			dockerfile: fmtDockerfile(`
+FROM %s
+COPY --chown=root:root \
+  --from=%s /src /dest
+`, signed, unsigned),
+			wantErr:       true,
+			wantExtracted: []string{signed, unsigned},
+		},
+		{
+			name: "comment and blank line inside continued copy are joined",
+			dockerfile: fmtDockerfile(`
+FROM %s
+COPY \
+  # not an instruction
+  \
+
+  --from=%s /src /dest
+`, signed, unsigned),
+			wantErr:       true,
+			wantExtracted: []string{signed, unsigned},
+		},
+		{
+			name:          "image name split by continuation is joined before verification",
+			dockerfile:    "FROM " + signed + "\nCOPY --from=" + unsignedHead + "\\\nd:latest /src /dest\n",
+			wantErr:       true,
+			wantExtracted: []string{signed, unsigned},
+		},
+		{
+			name:          "escape directive continuation still names the unsigned image",
+			dockerfile:    "# escape=" + "`\nFROM " + signed + "\nCOPY " + "`\n  --from=" + unsigned + " /src /dest\n",
+			wantErr:       true,
+			wantExtracted: []string{signed, unsigned},
+		},
+		{
+			name: "continued copy of the signed image is verified",
+			dockerfile: fmtDockerfile(`
+FROM scratch
+COPY \
+  --from=%s /src /dest
+`, signed),
+			wantErr:       false,
+			wantExtracted: []string{signed},
+		},
+		{
+			name: "continued from of the signed image is verified",
+			dockerfile: fmtDockerfile(`
+FROM \
+  %s
+`, signed),
+			wantErr:       false,
+			wantExtracted: []string{signed},
+		},
+		{
+			name: "continued from of the unsigned image is rejected",
+			dockerfile: fmtDockerfile(`
+FROM \
+  %s
+`, unsigned),
+			wantErr:       true,
+			wantExtracted: []string{unsigned},
+		},
+		{
+			name: "continued arg value is expanded before verification",
+			dockerfile: fmtDockerfile(`
+ARG \
+  IMAGE=%s
+FROM ${IMAGE}
+`, unsigned),
+			wantErr:       true,
+			wantExtracted: []string{unsigned},
+		},
+		{
+			name: "continued env value used by copy from is verified",
+			dockerfile: fmtDockerfile(`
+FROM %s
+ENV \
+  IMAGE=%s
+COPY \
+  --from=${IMAGE} /src /dest
+`, signed, unsigned),
+			wantErr:       true,
+			wantExtracted: []string{signed, unsigned},
+		},
+		{
+			name: "continued copy from a stage name is not an image",
+			dockerfile: fmtDockerfile(`
+FROM %s AS builder
+COPY \
+  --from=builder /src /dest
+`, signed),
+			wantErr:       false,
+			wantExtracted: []string{signed},
+			rejectExtract: []string{"builder"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "Dockerfile")
+			if err := os.WriteFile(path, []byte(tc.dockerfile), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			stderr, err := execDockerfileVerify(t, newCmd(), path)
+			extracted := extractedImageLine(stderr)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("verification succeeded for %q; extracted %q\nstderr:\n%s", tc.name, extracted, stderr)
+				}
+			} else if err != nil {
+				t.Fatalf("verification failed for %q: %v\nextracted %q\nstderr:\n%s", tc.name, err, extracted, stderr)
+			}
+			for _, image := range tc.wantExtracted {
+				if !strings.Contains(extracted, image) {
+					t.Fatalf("extracted images %q, wanted %q in them\nstderr:\n%s\nerr: %v", extracted, image, stderr, err)
+				}
+			}
+			for _, image := range tc.rejectExtract {
+				if strings.Contains(extracted, image) {
+					t.Fatalf("extracted images %q, which includes %q\nstderr:\n%s", extracted, image, stderr)
+				}
+			}
+		})
+	}
+}
+
+func execDockerfileVerify(t *testing.T, cmd *VerifyDockerfileCommand, dockerfile string) (string, error) {
+	t.Helper()
+	orig := os.Stderr
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	os.Stderr = writer
+	defer func() { os.Stderr = orig }()
+	execErr := cmd.Exec(context.Background(), []string{dockerfile})
+	writer.Close()
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, reader); err != nil {
+		t.Fatal(err)
+	}
+	return buf.String(), execErr
+}
+
+func extractedImageLine(stderr string) string {
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.HasPrefix(line, "Extracted image(s):") {
+			return strings.TrimPrefix(line, "Extracted image(s): ")
+		}
+	}
+	return ""
+}
+
+func fmtDockerfile(format string, args ...any) string {
+	return strings.TrimLeft(fmt.Sprintf(format, args...), "\n")
 }
